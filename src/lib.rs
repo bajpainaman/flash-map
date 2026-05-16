@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! FlashMap — GPU-native concurrent hash map.
 //!
 //! Bulk-only API designed for maximum GPU throughput:
@@ -46,9 +47,7 @@
 //! ```
 
 #[cfg(not(any(feature = "cuda", feature = "rayon")))]
-compile_error!(
-    "flash-map: enable at least one of 'cuda' or 'rayon' features"
-);
+compile_error!("flash-map: enable at least one of 'cuda' or 'rayon' features");
 
 mod error;
 mod hash;
@@ -114,6 +113,25 @@ impl<K: PodBound + Send + Sync, V: PodBound + Send + Sync> FlashMap<K, V> {
     /// Create a builder for fine-grained configuration.
     pub fn builder(capacity: usize) -> FlashMapBuilder {
         FlashMapBuilder::new(capacity)
+    }
+
+    /// Create a GPU FlashMap that shares an existing CUDA device context.
+    ///
+    /// Enables the device-resident pipeline: the Ed25519 verifier and FlashMap
+    /// share the same `Arc<CudaDevice>`, so `CudaSlice` buffers produced by
+    /// `verify_batch_device()` can be passed directly to `bulk_get_values_device()`
+    /// without going through host memory.
+    ///
+    /// Falls back to `FlashMapError::GpuRequired` when CUDA is not available.
+    #[cfg(feature = "cuda")]
+    pub fn from_device(
+        capacity: usize,
+        device: std::sync::Arc<CudaDevice>,
+    ) -> Result<Self, FlashMapError> {
+        let inner = gpu::GpuFlashMap::<K, V>::from_device(capacity, device)?;
+        Ok(FlashMap {
+            inner: FlashMapBackend::Gpu(inner),
+        })
     }
 
     // =================================================================
@@ -329,9 +347,7 @@ impl<K: PodBound + Send + Sync, V: PodBound + Send + Sync> FlashMap<K, V> {
         count: usize,
     ) -> Result<(), FlashMapError> {
         match &mut self.inner {
-            FlashMapBackend::Gpu(m) => {
-                m.bulk_insert_device_uncounted(d_keys, d_values, count)
-            }
+            FlashMapBackend::Gpu(m) => m.bulk_insert_device_uncounted(d_keys, d_values, count),
             #[cfg(feature = "rayon")]
             FlashMapBackend::Rayon(_) => Err(FlashMapError::GpuRequired),
         }
@@ -348,11 +364,36 @@ impl<K: PodBound + Send + Sync, V: PodBound + Send + Sync> FlashMap<K, V> {
             FlashMapBackend::Rayon(_) => Err(FlashMapError::GpuRequired),
         }
     }
+
+    /// Call `f` with references to all internal GPU table device slices.
+    ///
+    /// Enables external CUDA kernels (e.g., `execute_transfers_gpu`) to operate
+    /// directly on the cuckoo hash table without any D→H/H→D transfers.
+    ///
+    /// Returns `Err(FlashMapError::GpuRequired)` when using the Rayon backend.
+    #[cfg(feature = "cuda")]
+    pub fn with_gpu_table_raw<R, F>(&self, f: F) -> Result<R, FlashMapError>
+    where
+        F: FnOnce(
+            &CudaSlice<u8>,  // d_keys
+            &CudaSlice<u32>, // d_flags
+            &CudaSlice<u8>,  // d_values
+            &CudaSlice<u8>,  // d_stash_keys
+            &CudaSlice<u32>, // d_stash_flags
+            &CudaSlice<u8>,  // d_stash_values
+            &CudaSlice<u32>, // d_stash_count
+            u64,             // num_buckets_mask
+        ) -> R,
+    {
+        match &self.inner {
+            FlashMapBackend::Gpu(m) => Ok(m.with_gpu_table_raw(f)),
+            #[cfg(feature = "rayon")]
+            FlashMapBackend::Rayon(_) => Err(FlashMapError::GpuRequired),
+        }
+    }
 }
 
-impl<K: PodBound + Send + Sync, V: PodBound + Send + Sync> std::fmt::Debug
-    for FlashMap<K, V>
-{
+impl<K: PodBound + Send + Sync, V: PodBound + Send + Sync> std::fmt::Debug for FlashMap<K, V> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let backend = match &self.inner {
             #[cfg(feature = "cuda")]
@@ -364,7 +405,10 @@ impl<K: PodBound + Send + Sync, V: PodBound + Send + Sync> std::fmt::Debug
             .field("backend", &backend)
             .field("len", &self.len())
             .field("capacity", &self.capacity())
-            .field("load_factor", &format!("{:.1}%", self.load_factor() * 100.0))
+            .field(
+                "load_factor",
+                &format!("{:.1}%", self.load_factor() * 100.0),
+            )
             .finish()
     }
 }
@@ -418,12 +462,12 @@ impl FlashMapBuilder {
 
         #[cfg(feature = "cuda")]
         if !self.force_rayon {
-            match gpu::GpuFlashMap::<K, V>::new(
-                self.capacity,
-                self.hash_strategy,
-                self.device_id,
-            ) {
-                Ok(m) => return Ok(FlashMap { inner: FlashMapBackend::Gpu(m) }),
+            match gpu::GpuFlashMap::<K, V>::new(self.capacity, self.hash_strategy, self.device_id) {
+                Ok(m) => {
+                    return Ok(FlashMap {
+                        inner: FlashMapBackend::Gpu(m),
+                    })
+                }
                 Err(e) => _gpu_err = Some(e),
             }
         }

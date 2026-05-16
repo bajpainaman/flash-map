@@ -9,8 +9,7 @@ type SeqNum = u64;
 
 fn main() {
     let capacity: usize = 1_000_000;
-    let mut seen: FlashMap<PacketHash, SeqNum> =
-        FlashMap::with_capacity(capacity).unwrap();
+    let mut seen: FlashMap<PacketHash, SeqNum> = FlashMap::with_capacity(capacity).unwrap();
 
     // Simulate incoming packet batch (50K packets)
     let batch_size: usize = 50_000;

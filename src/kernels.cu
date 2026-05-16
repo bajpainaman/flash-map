@@ -1,33 +1,46 @@
-// FlashMap CUDA kernels — GPU-native concurrent hash map
+// FlashMap CUDA kernels — bucketed cuckoo hashing
 //
-// Robin Hood hashing with probe distance early exit.
-// Warp-cooperative probing for bulk_get and bulk_remove:
-//   32 threads (1 warp) handle 1 query, probing 32 slots in parallel.
-//   __ballot_sync detects match/exit across all lanes simultaneously.
+// Replaces Robin Hood hashing. Architecture:
+//   BUCKET_SIZE=4: 4 slots per bucket, 128 bytes per bucket (2 GPU cache lines).
+//   Two independent hash functions:
+//     h1 = bytes[0..8] as little-endian u64 (identity, zero-compute)
+//     h2 = bytes[8..16] as little-endian u64 (independent bits for crypto keys)
+//   num_buckets = capacity / BUCKET_SIZE (always power of 2)
 //
 // SoA memory layout (Struct of Arrays for coalesced GPU access):
-//   keys:   capacity * key_size bytes   (contiguous key storage)
-//   flags:  capacity * sizeof(u32)      (packed: 28-bit probe distance | 4-bit flag)
-//   values: capacity * value_size bytes (contiguous value storage)
+//   keys:   capacity * key_size bytes
+//   flags:  capacity * sizeof(u32)  (EMPTY=0, OCCUPIED=1, RESERVED=2)
+//   values: capacity * value_size bytes
 //
-// Packed flag format (u32):
-//   bits [3:0]  — flag state (EMPTY, OCCUPIED, TOMBSTONE, INSERTING)
-//   bits [31:4] — probe distance from home slot (max 268M)
+// Stash: 1024-entry overflow for cuckoo eviction chains that exceed MAX_BOUNCES.
+//   d_stash_keys:   STASH_SIZE * key_size bytes
+//   d_stash_values: STASH_SIZE * value_size bytes
+//   d_stash_flags:  STASH_SIZE * sizeof(u32) (same flag encoding)
+//   d_stash_count:  1 * sizeof(u32) (atomicAdd counter)
 //
-// Robin Hood invariant: among consecutive OCCUPIED slots, probe distances
-// are non-decreasing. This enables early exit on miss: if current probe
-// depth exceeds a resident's stored distance, the key can't exist.
+// Insert (1 thread per key):
+//   Try bucket h1(key) % num_buckets — scan 4 slots, CAS EMPTY->RESERVED, write, set OCCUPIED.
+//   Try bucket h2(key) % num_buckets — same.
+//   Both full: evict from bucket1 slot (tid % 4), displaced key tries alternate bucket.
+//   Max MAX_BOUNCES bounces. On exhaustion: write to stash via atomicAdd.
 //
-// All capacities are powers of 2. Modulo uses bitmask: slot & capacity_mask.
+// Lookup (1 warp per key, warp-cooperative):
+//   Lane 0 computes h1, h2, broadcasts both bucket base indices.
+//   Lanes 0-3 check bucket1, lanes 4-7 check bucket2 (8 total active lanes).
+//   __ballot_sync for match detection. Then linear stash scan if no match.
+//   O(1) constant time.
+//
+// Remove: check both buckets + stash, CAS OCCUPIED->EMPTY (no tombstones needed).
+//
+// Flags: EMPTY=0, OCCUPIED=1, RESERVED=2 (no probe distance needed).
 
 #define FLAG_EMPTY     0u
 #define FLAG_OCCUPIED  1u
-#define FLAG_TOMBSTONE 2u
-#define FLAG_INSERTING 3u
+#define FLAG_RESERVED  2u
 
-#define GET_FLAG(f)          ((f) & 0xFu)
-#define GET_DIST(f)          ((f) >> 4)
-#define MAKE_FLAG(flag, dist) ((unsigned int)((unsigned int)(dist) << 4) | ((flag) & 0xFu))
+#define BUCKET_SIZE    4u
+#define MAX_BOUNCES    10u
+#define STASH_SIZE     1024u
 
 #define FM_MAX_KV_SIZE 256u
 #define WARP_SIZE 32u
@@ -37,66 +50,33 @@
 // Hash functions
 // ============================================================================
 
-// Identity hash: first 8 bytes of key as little-endian u64.
-// Zero compute — ideal for pre-hashed keys (SHA256 digests, ed25519 pubkeys).
-__device__ __forceinline__ unsigned long long fm_identity_hash(
+// h1: bytes[0..8] as little-endian u64 — identity hash, zero compute.
+__device__ __forceinline__ unsigned long long fm_h1(
     const unsigned char* key, unsigned int key_size
 ) {
     unsigned long long h = 0;
-    unsigned int n = key_size < 8 ? key_size : 8;
+    unsigned int n = key_size < 8u ? key_size : 8u;
     for (unsigned int i = 0; i < n; i++)
         h |= ((unsigned long long)key[i]) << (i * 8);
     return h;
 }
 
-// MurmurHash3-inspired 64-bit hash over full key.
-// Good distribution for sequential or low-entropy keys.
-__device__ __forceinline__ unsigned long long fm_murmur3_hash(
+// h2: bytes[8..16] as little-endian u64 — second independent hash.
+__device__ __forceinline__ unsigned long long fm_h2(
     const unsigned char* key, unsigned int key_size
 ) {
-    unsigned long long h = 0x9e3779b97f4a7c15ULL;
-    unsigned int chunks = key_size / 8;
-
-    for (unsigned int c = 0; c < chunks; c++) {
-        unsigned long long k = 0;
-        for (unsigned int i = 0; i < 8; i++)
-            k |= ((unsigned long long)key[c * 8 + i]) << (i * 8);
-        k *= 0xff51afd7ed558ccdULL;
-        k ^= k >> 33;
-        k *= 0xc4ceb9fe1a85ec53ULL;
-        k ^= k >> 33;
-        h ^= k;
-        h = h * 5 + 0x52dce729;
+    if (key_size <= 8u) {
+        return fm_h1(key, key_size) ^ 0x9e3779b97f4a7c15ULL;
     }
-
-    unsigned long long rem = 0;
-    for (unsigned int i = chunks * 8; i < key_size; i++)
-        rem |= ((unsigned long long)key[i]) << ((i - chunks * 8) * 8);
-    if (rem != 0 || key_size % 8 != 0) {
-        rem *= 0xff51afd7ed558ccdULL;
-        rem ^= rem >> 33;
-        h ^= rem;
-    }
-
-    h ^= (unsigned long long)key_size;
-    h ^= h >> 33;
-    h *= 0xff51afd7ed558ccdULL;
-    h ^= h >> 33;
-    h *= 0xc4ceb9fe1a85ec53ULL;
-    h ^= h >> 33;
+    unsigned long long h = 0;
+    unsigned int end = key_size < 16u ? key_size : 16u;
+    for (unsigned int i = 8u; i < end; i++)
+        h |= ((unsigned long long)key[i]) << ((i - 8u) * 8);
     return h;
 }
 
-__device__ __forceinline__ unsigned long long fm_hash(
-    const unsigned char* key, unsigned int key_size, unsigned int mode
-) {
-    return mode == 0
-        ? fm_identity_hash(key, key_size)
-        : fm_murmur3_hash(key, key_size);
-}
-
 // ============================================================================
-// Key comparison — uses uint4 (16-byte) chunks when aligned, else byte-by-byte
+// Key comparison
 // ============================================================================
 
 __device__ __forceinline__ bool fm_keys_equal(
@@ -135,7 +115,7 @@ __device__ __forceinline__ bool fm_keys_equal(
 }
 
 // ============================================================================
-// Copy / swap helpers — use uint4 for 16-byte aligned sizes
+// Copy helpers
 // ============================================================================
 
 __device__ __forceinline__ void fm_copy(
@@ -172,39 +152,8 @@ __device__ __forceinline__ void fm_copy_ldg(
     }
 }
 
-__device__ __forceinline__ void fm_swap(
-    unsigned char* __restrict__ a,
-    unsigned char* __restrict__ b,
-    unsigned int n
-) {
-    if (n % 16 == 0) {
-        for (unsigned int i = 0; i < n / 16; i++) {
-            uint4 tmp = ((uint4*)a)[i];
-            ((uint4*)a)[i] = ((uint4*)b)[i];
-            ((uint4*)b)[i] = tmp;
-        }
-    } else if (n % 4 == 0) {
-        for (unsigned int i = 0; i < n / 4; i++) {
-            unsigned int tmp = ((unsigned int*)a)[i];
-            ((unsigned int*)a)[i] = ((unsigned int*)b)[i];
-            ((unsigned int*)b)[i] = tmp;
-        }
-    } else {
-        for (unsigned int i = 0; i < n; i++) {
-            unsigned char tmp = a[i];
-            a[i] = b[i];
-            b[i] = tmp;
-        }
-    }
-}
-
 // ============================================================================
-// Conditional compilation: define COMPILE_INSERT or COMPILE_QUERY from
-// the host to compile each kernel set as a separate PTX module. This
-// isolates register allocation so warp-coop intrinsics don't spill the
-// insert kernel's local arrays.
-//
-// If neither is defined, all kernels compile together (single-module mode).
+// Conditional compilation
 // ============================================================================
 
 #if !defined(COMPILE_INSERT) && !defined(COMPILE_QUERY)
@@ -215,106 +164,124 @@ __device__ __forceinline__ void fm_swap(
 // ============================================================================
 #ifdef COMPILE_INSERT
 // ============================================================================
-// Bulk Insert — Robin Hood with eviction (1 thread per key)
-//
-// Insert stays thread-per-key because Robin Hood eviction chains are
-// inherently sequential: each eviction depends on the previous one.
-// ============================================================================
 
 extern "C" __global__ void flashmap_bulk_insert(
     unsigned char*       __restrict__ keys,
     unsigned int*        __restrict__ flags,
     unsigned char*       __restrict__ values,
+    unsigned char*       __restrict__ stash_keys,
+    unsigned int*        __restrict__ stash_flags,
+    unsigned char*       __restrict__ stash_values,
+    unsigned int*        __restrict__ stash_count,
     const unsigned char* __restrict__ in_keys,
     const unsigned char* __restrict__ in_values,
-    unsigned long long capacity_mask,
+    unsigned long long num_buckets_mask,
     unsigned int key_size,
     unsigned int value_size,
     unsigned int num_ops,
-    unsigned int hash_mode,
     unsigned int* __restrict__ num_inserted
 ) {
     unsigned int tid = blockIdx.x * blockDim.x + threadIdx.x;
     if (tid >= num_ops) return;
 
-    // Local buffers for key/value (supports eviction chain)
     unsigned char cur_key[FM_MAX_KV_SIZE];
     unsigned char cur_val[FM_MAX_KV_SIZE];
     fm_copy(cur_key, in_keys + (unsigned long long)tid * key_size, key_size);
     fm_copy(cur_val, in_values + (unsigned long long)tid * value_size, value_size);
 
-    unsigned long long home = fm_hash(cur_key, key_size, hash_mode) & capacity_mask;
-    unsigned long long p = 0;
+    unsigned int bounces = 0u;
 
     for (;;) {
-        if (p > capacity_mask) return; // safety: table full
+        unsigned long long h1 = fm_h1(cur_key, key_size) & num_buckets_mask;
+        unsigned long long h2 = fm_h2(cur_key, key_size) & num_buckets_mask;
+        if (h1 == h2) h2 = (h1 + 1u) & num_buckets_mask;
 
-        unsigned long long idx = (home + p) & capacity_mask;
-        unsigned int f = flags[idx];
-        unsigned int flag = GET_FLAG(f);
-        unsigned int dist = GET_DIST(f);
+        // Try bucket1 (h1), then bucket2 (h2)
+        for (unsigned int bsel = 0u; bsel < 2u; bsel++) {
+            unsigned long long bucket_idx = (bsel == 0u) ? h1 : h2;
+            unsigned long long base = bucket_idx * BUCKET_SIZE;
 
-        // Occupied — check for same-key update or Robin Hood eviction
-        if (flag == FLAG_OCCUPIED) {
-            if (fm_keys_equal(keys + idx * key_size, cur_key, key_size)) {
-                // Update existing — not a new insert
-                fm_copy(values + idx * value_size, cur_val, value_size);
-                return;
-            }
+            for (unsigned int s = 0u; s < BUCKET_SIZE; s++) {
+                unsigned long long slot = base + s;
+                unsigned int f = flags[slot];
 
-            if (p > dist) {
-                // Robin Hood: evict resident (short probe dist), take slot
-                unsigned int new_f = MAKE_FLAG(FLAG_INSERTING, p);
-                unsigned int old = atomicCAS(&flags[idx], f, new_f);
-                if (old == f) {
-                    // Swap: our key/val into slot, evicted into cur buffers
-                    fm_swap(keys + idx * key_size, cur_key, key_size);
-                    fm_swap(values + idx * value_size, cur_val, value_size);
-                    __threadfence();
-                    flags[idx] = MAKE_FLAG(FLAG_OCCUPIED, p);
-
-                    // Continue inserting evicted key from its next probe pos
-                    home = fm_hash(cur_key, key_size, hash_mode) & capacity_mask;
-                    p = dist + 1;
+                if (f == FLAG_OCCUPIED) {
+                    if (fm_keys_equal(keys + slot * key_size, cur_key, key_size)) {
+                        fm_copy(values + slot * value_size, cur_val, value_size);
+                        return;
+                    }
                     continue;
                 }
-                // CAS failed — another thread claimed this slot, retry
-                continue;
+
+                if (f == FLAG_EMPTY) {
+                    unsigned int old = atomicCAS(&flags[slot], FLAG_EMPTY, FLAG_RESERVED);
+                    if (old == FLAG_EMPTY) {
+                        fm_copy(keys + slot * key_size, cur_key, key_size);
+                        fm_copy(values + slot * value_size, cur_val, value_size);
+                        __threadfence();
+                        flags[slot] = FLAG_OCCUPIED;
+                        atomicAdd(num_inserted, 1u);
+                        return;
+                    }
+                    // CAS failed — re-read and check
+                    f = flags[slot];
+                    if (f == FLAG_OCCUPIED &&
+                        fm_keys_equal(keys + slot * key_size, cur_key, key_size)) {
+                        fm_copy(values + slot * value_size, cur_val, value_size);
+                        return;
+                    }
+                    continue;
+                }
+                // FLAG_RESERVED: skip
             }
-
-            p++;
-            continue;
         }
 
-        // Empty or tombstone — try to claim via atomicCAS
-        if (flag == FLAG_EMPTY || flag == FLAG_TOMBSTONE) {
-            unsigned int new_f = MAKE_FLAG(FLAG_INSERTING, p);
-            unsigned int old = atomicCAS(&flags[idx], f, new_f);
-            if (old == f) {
-                // Claimed — write key + value, then publish
-                fm_copy(keys + idx * key_size, cur_key, key_size);
-                fm_copy(values + idx * value_size, cur_val, value_size);
-                __threadfence();
-                flags[idx] = MAKE_FLAG(FLAG_OCCUPIED, p);
-                atomicAdd(num_inserted, 1u);
-                return;
+        // Both buckets full — evict from bucket1 at slot (tid % BUCKET_SIZE)
+        if (bounces >= MAX_BOUNCES) {
+            unsigned int stash_idx = atomicAdd(stash_count, 1u);
+            if (stash_idx < STASH_SIZE) {
+                unsigned int old = atomicCAS(&stash_flags[stash_idx], FLAG_EMPTY, FLAG_RESERVED);
+                if (old == FLAG_EMPTY) {
+                    fm_copy(stash_keys + (unsigned long long)stash_idx * key_size, cur_key, key_size);
+                    fm_copy(stash_values + (unsigned long long)stash_idx * value_size, cur_val, value_size);
+                    __threadfence();
+                    stash_flags[stash_idx] = FLAG_OCCUPIED;
+                    atomicAdd(num_inserted, 1u);
+                }
             }
-            // CAS failed — another thread claimed this slot, retry
+            return;
+        }
+
+        bounces++;
+
+        // Evict from bucket1 at (tid % BUCKET_SIZE)
+        unsigned long long evict_h1 = fm_h1(cur_key, key_size) & num_buckets_mask;
+        unsigned long long evict_h2 = fm_h2(cur_key, key_size) & num_buckets_mask;
+        if (evict_h1 == evict_h2) evict_h2 = (evict_h1 + 1u) & num_buckets_mask;
+
+        unsigned long long evict_slot = evict_h1 * BUCKET_SIZE + (tid % BUCKET_SIZE);
+
+        unsigned int old = atomicCAS(&flags[evict_slot], FLAG_OCCUPIED, FLAG_RESERVED);
+        if (old != FLAG_OCCUPIED) {
+            bounces--;
             continue;
         }
 
-        // FLAG_INSERTING — another thread is writing here, spin
-        if (flag == FLAG_INSERTING) {
-            continue;
-        }
+        unsigned char evict_key[FM_MAX_KV_SIZE];
+        unsigned char evict_val[FM_MAX_KV_SIZE];
+        fm_copy(evict_key, keys + evict_slot * key_size, key_size);
+        fm_copy(evict_val, values + evict_slot * value_size, value_size);
 
-        p++;
+        fm_copy(keys + evict_slot * key_size, cur_key, key_size);
+        fm_copy(values + evict_slot * value_size, cur_val, value_size);
+        __threadfence();
+        flags[evict_slot] = FLAG_OCCUPIED;
+
+        fm_copy(cur_key, evict_key, key_size);
+        fm_copy(cur_val, evict_val, value_size);
+        // Loop: displaced key will try both its buckets next iteration
     }
 }
-
-// ============================================================================
-// Utility kernels (part of insert module — simple thread-per-slot)
-// ============================================================================
 
 extern "C" __global__ void flashmap_clear(
     unsigned int* __restrict__ flags,
@@ -325,6 +292,16 @@ extern "C" __global__ void flashmap_clear(
     flags[tid] = FLAG_EMPTY;
 }
 
+extern "C" __global__ void flashmap_clear_stash(
+    unsigned int* __restrict__ stash_flags,
+    unsigned int* __restrict__ stash_count
+) {
+    unsigned int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid >= STASH_SIZE) return;
+    stash_flags[tid] = FLAG_EMPTY;
+    if (tid == 0) *stash_count = 0u;
+}
+
 extern "C" __global__ void flashmap_count(
     const unsigned int* __restrict__ flags,
     unsigned long long capacity,
@@ -332,48 +309,31 @@ extern "C" __global__ void flashmap_count(
 ) {
     unsigned long long tid = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (tid >= capacity) return;
-    if (GET_FLAG(flags[tid]) == FLAG_OCCUPIED)
+    if (flags[tid] == FLAG_OCCUPIED)
         atomicAdd(count, 1u);
 }
 
-// ============================================================================
 #endif // COMPILE_INSERT
-// ============================================================================
 
 // ============================================================================
 #ifdef COMPILE_QUERY
-// ============================================================================
-// Warp-Cooperative Bulk Lookup
-//
-// 1 warp (32 threads) handles 1 query. Each iteration, 32 lanes probe 32
-// consecutive slots in parallel. __ballot_sync detects:
-//   - EMPTY slot → key definitely absent (Robin Hood or not)
-//   - OCCUPIED with matching key → found
-//   - Robin Hood early exit: probe_depth > stored distance
-//
-// Lane 0 broadcasts the query's home slot to all lanes via __shfl_sync.
-// Each lane probes slot (home + base + lane) & capacity_mask.
-//
-// Exit logic:
-//   1. If any lane sees EMPTY → key can't be further. Done.
-//   2. If any lane finds a match → copy value, mark found. Done.
-//   3. Robin Hood exit: find earliest lane where probe_dist > resident_dist
-//      AND slot is not TOMBSTONE. Any match must be before that lane.
-//      Filter match_mask to only include lanes before first_exit.
 // ============================================================================
 
 extern "C" __global__ void flashmap_bulk_get(
     const unsigned char* __restrict__ keys,
     const unsigned int*  __restrict__ flags,
     const unsigned char* __restrict__ values,
+    const unsigned char* __restrict__ stash_keys,
+    const unsigned int*  __restrict__ stash_flags,
+    const unsigned char* __restrict__ stash_values,
+    const unsigned int*  __restrict__ stash_count,
     const unsigned char* __restrict__ query_keys,
     unsigned char*       __restrict__ out_values,
     unsigned char*       __restrict__ out_found,
-    unsigned long long capacity_mask,
+    unsigned long long num_buckets_mask,
     unsigned int key_size,
     unsigned int value_size,
-    unsigned int num_queries,
-    unsigned int hash_mode
+    unsigned int num_queries
 ) {
     unsigned int global_tid = blockIdx.x * blockDim.x + threadIdx.x;
     unsigned int warp_id = global_tid / WARP_SIZE;
@@ -381,114 +341,89 @@ extern "C" __global__ void flashmap_bulk_get(
 
     if (warp_id >= num_queries) return;
 
-    // Lane 0 computes hash, broadcasts to all lanes
     const unsigned char* qk = query_keys + (unsigned long long)warp_id * key_size;
-    unsigned long long home = 0;
+
+    unsigned long long base1 = 0, base2 = 0;
     if (lane == 0) {
-        home = fm_hash(qk, key_size, hash_mode) & capacity_mask;
+        unsigned long long h1 = fm_h1(qk, key_size) & num_buckets_mask;
+        unsigned long long h2 = fm_h2(qk, key_size) & num_buckets_mask;
+        if (h1 == h2) h2 = (h1 + 1u) & num_buckets_mask;
+        base1 = h1 * BUCKET_SIZE;
+        base2 = h2 * BUCKET_SIZE;
     }
-    home = __shfl_sync(FULL_WARP_MASK, home, 0);
+    base1 = __shfl_sync(FULL_WARP_MASK, base1, 0);
+    base2 = __shfl_sync(FULL_WARP_MASK, base2, 0);
 
-    unsigned long long base = 0;
+    unsigned int is_match = 0u;
+    unsigned long long my_slot = 0;
 
-    while (base <= capacity_mask) {
-        unsigned long long probe_dist = base + lane;
-        unsigned long long idx = (home + probe_dist) & capacity_mask;
-
-        // Each lane loads its slot's flag
-        unsigned int f = __ldg(&flags[idx]);
-        unsigned int flag = GET_FLAG(f);
-        unsigned int dist = GET_DIST(f);
-
-        // Detect EMPTY slots across warp
-        unsigned int empty_mask = __ballot_sync(FULL_WARP_MASK, flag == FLAG_EMPTY);
-
-        // Detect Robin Hood early exit: probe deeper than resident
-        // Only for OCCUPIED slots (tombstones don't count for RH exit)
-        unsigned int rh_exit = (flag == FLAG_OCCUPIED && probe_dist > dist) ? 1u : 0u;
-        unsigned int exit_mask = __ballot_sync(FULL_WARP_MASK, rh_exit);
-
-        // Combined termination mask: either EMPTY or RH early exit
-        unsigned int term_mask = empty_mask | exit_mask;
-
-        // Detect key matches (only in OCCUPIED, non-INSERTING slots)
-        unsigned int is_match = 0u;
-        if (flag == FLAG_OCCUPIED && probe_dist <= capacity_mask) {
-            is_match = fm_keys_equal(keys + idx * key_size, qk, key_size) ? 1u : 0u;
+    if (lane < BUCKET_SIZE) {
+        my_slot = base1 + lane;
+        unsigned int f = __ldg(&flags[my_slot]);
+        if (f == FLAG_OCCUPIED) {
+            is_match = fm_keys_equal(keys + my_slot * key_size, qk, key_size) ? 1u : 0u;
         }
-        unsigned int match_mask = __ballot_sync(FULL_WARP_MASK, is_match);
-
-        // If there's a termination point, only matches BEFORE it are valid
-        if (term_mask != 0u) {
-            unsigned int first_term = __ffs(term_mask) - 1; // 0-indexed lane
-            unsigned int valid_mask = (first_term < 31u) ? ((1u << (first_term + 1)) - 1) : FULL_WARP_MASK;
-            match_mask &= valid_mask;
+    } else if (lane < 2u * BUCKET_SIZE) {
+        my_slot = base2 + (lane - BUCKET_SIZE);
+        unsigned int f = __ldg(&flags[my_slot]);
+        if (f == FLAG_OCCUPIED) {
+            is_match = fm_keys_equal(keys + my_slot * key_size, qk, key_size) ? 1u : 0u;
         }
+    }
 
-        if (match_mask != 0u) {
-            // Found! Lane with the match copies the value
-            unsigned int winner = __ffs(match_mask) - 1;
-            if (lane == winner) {
+    unsigned int match_mask = __ballot_sync(FULL_WARP_MASK, is_match);
+
+    if (match_mask != 0u) {
+        unsigned int winner = __ffs(match_mask) - 1;
+        if (lane == winner) {
+            fm_copy_ldg(
+                out_values + (unsigned long long)warp_id * value_size,
+                values + my_slot * value_size,
+                value_size
+            );
+            out_found[warp_id] = 1;
+        }
+        return;
+    }
+
+    // Stash scan
+    unsigned int n_stash = __ldg(stash_count);
+    if (n_stash > STASH_SIZE) n_stash = STASH_SIZE;
+
+    for (unsigned int si = lane; si < n_stash; si += WARP_SIZE) {
+        unsigned int f = __ldg(&stash_flags[si]);
+        if (f == FLAG_OCCUPIED) {
+            if (fm_keys_equal(stash_keys + (unsigned long long)si * key_size, qk, key_size)) {
                 fm_copy_ldg(
                     out_values + (unsigned long long)warp_id * value_size,
-                    values + idx * value_size,
+                    stash_values + (unsigned long long)si * value_size,
                     value_size
                 );
                 out_found[warp_id] = 1;
+                return;
             }
-            return;
         }
-
-        // If any termination lane was hit and no match found → miss
-        if (term_mask != 0u) {
-            if (lane == 0) {
-                out_found[warp_id] = 0;
-            }
-            return;
-        }
-
-        // Check if any lane is spinning on INSERTING — if so, don't advance
-        // past those slots. But we can advance past completed slots.
-        unsigned int inserting_mask = __ballot_sync(FULL_WARP_MASK, flag == FLAG_INSERTING);
-        if (inserting_mask != 0u) {
-            // Retry from the first INSERTING lane's position
-            unsigned int first_inserting = __ffs(inserting_mask) - 1;
-            base += first_inserting;
-            continue;
-        }
-
-        // All 32 lanes saw OCCUPIED or TOMBSTONE with no match — advance 32
-        base += WARP_SIZE;
     }
 
-    // Wrapped entire table — not found
     if (lane == 0) {
         out_found[warp_id] = 0;
     }
 }
 
-// ============================================================================
-// Values-only lookup — no found mask, warp-cooperative
-//
-// Same algorithm as flashmap_bulk_get but without out_found output.
-// Missing keys get zeroed output (from alloc_zeros on host side).
-// Saves 1 device alloc + 1 global write per query.
-//
-// For pipelines where keys are guaranteed to exist (e.g., Merkle tree
-// child lookups in a fully populated tree).
-// ============================================================================
-
 extern "C" __global__ void flashmap_bulk_get_values_only(
     const unsigned char* __restrict__ keys,
     const unsigned int*  __restrict__ flags,
     const unsigned char* __restrict__ values,
+    const unsigned char* __restrict__ stash_keys,
+    const unsigned int*  __restrict__ stash_flags,
+    const unsigned char* __restrict__ stash_values,
+    const unsigned int*  __restrict__ stash_count,
     const unsigned char* __restrict__ query_keys,
     unsigned char*       __restrict__ out_values,
-    unsigned long long capacity_mask,
+    unsigned long long num_buckets_mask,
     unsigned int key_size,
     unsigned int value_size,
-    unsigned int num_queries,
-    unsigned int hash_mode
+    unsigned int num_queries
 ) {
     unsigned int global_tid = blockIdx.x * blockDim.x + threadIdx.x;
     unsigned int warp_id = global_tid / WARP_SIZE;
@@ -497,79 +432,77 @@ extern "C" __global__ void flashmap_bulk_get_values_only(
     if (warp_id >= num_queries) return;
 
     const unsigned char* qk = query_keys + (unsigned long long)warp_id * key_size;
-    unsigned long long home = 0;
+
+    unsigned long long base1 = 0, base2 = 0;
     if (lane == 0) {
-        home = fm_hash(qk, key_size, hash_mode) & capacity_mask;
+        unsigned long long h1 = fm_h1(qk, key_size) & num_buckets_mask;
+        unsigned long long h2 = fm_h2(qk, key_size) & num_buckets_mask;
+        if (h1 == h2) h2 = (h1 + 1u) & num_buckets_mask;
+        base1 = h1 * BUCKET_SIZE;
+        base2 = h2 * BUCKET_SIZE;
     }
-    home = __shfl_sync(FULL_WARP_MASK, home, 0);
+    base1 = __shfl_sync(FULL_WARP_MASK, base1, 0);
+    base2 = __shfl_sync(FULL_WARP_MASK, base2, 0);
 
-    unsigned long long base = 0;
+    unsigned int is_match = 0u;
+    unsigned long long my_slot = 0;
 
-    while (base <= capacity_mask) {
-        unsigned long long probe_dist = base + lane;
-        unsigned long long idx = (home + probe_dist) & capacity_mask;
-
-        unsigned int f = __ldg(&flags[idx]);
-        unsigned int flag = GET_FLAG(f);
-        unsigned int dist = GET_DIST(f);
-
-        unsigned int empty_mask = __ballot_sync(FULL_WARP_MASK, flag == FLAG_EMPTY);
-        unsigned int rh_exit = (flag == FLAG_OCCUPIED && probe_dist > dist) ? 1u : 0u;
-        unsigned int exit_mask = __ballot_sync(FULL_WARP_MASK, rh_exit);
-        unsigned int term_mask = empty_mask | exit_mask;
-
-        unsigned int is_match = 0u;
-        if (flag == FLAG_OCCUPIED && probe_dist <= capacity_mask) {
-            is_match = fm_keys_equal(keys + idx * key_size, qk, key_size) ? 1u : 0u;
+    if (lane < BUCKET_SIZE) {
+        my_slot = base1 + lane;
+        unsigned int f = __ldg(&flags[my_slot]);
+        if (f == FLAG_OCCUPIED) {
+            is_match = fm_keys_equal(keys + my_slot * key_size, qk, key_size) ? 1u : 0u;
         }
-        unsigned int match_mask = __ballot_sync(FULL_WARP_MASK, is_match);
-
-        if (term_mask != 0u) {
-            unsigned int first_term = __ffs(term_mask) - 1;
-            unsigned int valid_mask = (first_term < 31u) ? ((1u << (first_term + 1)) - 1) : FULL_WARP_MASK;
-            match_mask &= valid_mask;
+    } else if (lane < 2u * BUCKET_SIZE) {
+        my_slot = base2 + (lane - BUCKET_SIZE);
+        unsigned int f = __ldg(&flags[my_slot]);
+        if (f == FLAG_OCCUPIED) {
+            is_match = fm_keys_equal(keys + my_slot * key_size, qk, key_size) ? 1u : 0u;
         }
+    }
 
-        if (match_mask != 0u) {
-            unsigned int winner = __ffs(match_mask) - 1;
-            if (lane == winner) {
+    unsigned int match_mask = __ballot_sync(FULL_WARP_MASK, is_match);
+
+    if (match_mask != 0u) {
+        unsigned int winner = __ffs(match_mask) - 1;
+        if (lane == winner) {
+            fm_copy_ldg(
+                out_values + (unsigned long long)warp_id * value_size,
+                values + my_slot * value_size,
+                value_size
+            );
+        }
+        return;
+    }
+
+    unsigned int n_stash = __ldg(stash_count);
+    if (n_stash > STASH_SIZE) n_stash = STASH_SIZE;
+
+    for (unsigned int si = lane; si < n_stash; si += WARP_SIZE) {
+        unsigned int f = __ldg(&stash_flags[si]);
+        if (f == FLAG_OCCUPIED) {
+            if (fm_keys_equal(stash_keys + (unsigned long long)si * key_size, qk, key_size)) {
                 fm_copy_ldg(
                     out_values + (unsigned long long)warp_id * value_size,
-                    values + idx * value_size,
+                    stash_values + (unsigned long long)si * value_size,
                     value_size
                 );
+                return;
             }
-            return;
         }
-
-        if (term_mask != 0u) return;
-
-        unsigned int inserting_mask = __ballot_sync(FULL_WARP_MASK, flag == FLAG_INSERTING);
-        if (inserting_mask != 0u) {
-            unsigned int first_inserting = __ffs(inserting_mask) - 1;
-            base += first_inserting;
-            continue;
-        }
-
-        base += WARP_SIZE;
     }
 }
-
-// ============================================================================
-// Warp-Cooperative Bulk Remove — Robin Hood early exit + atomicCAS tombstone
-//
-// Same warp-cooperative pattern as bulk_get: 1 warp per query, 32 slots
-// probed in parallel. On match, the winning lane atomicCAS to tombstone.
-// ============================================================================
 
 extern "C" __global__ void flashmap_bulk_remove(
     const unsigned char* __restrict__ keys,
     unsigned int*        __restrict__ flags,
+    unsigned char*       __restrict__ stash_keys,
+    unsigned int*        __restrict__ stash_flags,
     const unsigned char* __restrict__ query_keys,
-    unsigned long long capacity_mask,
+    const unsigned int*  __restrict__ stash_count,
+    unsigned long long num_buckets_mask,
     unsigned int key_size,
     unsigned int num_ops,
-    unsigned int hash_mode,
     unsigned int* __restrict__ num_removed
 ) {
     unsigned int global_tid = blockIdx.x * blockDim.x + threadIdx.x;
@@ -579,70 +512,63 @@ extern "C" __global__ void flashmap_bulk_remove(
     if (warp_id >= num_ops) return;
 
     const unsigned char* qk = query_keys + (unsigned long long)warp_id * key_size;
-    unsigned long long home = 0;
+
+    unsigned long long base1 = 0, base2 = 0;
     if (lane == 0) {
-        home = fm_hash(qk, key_size, hash_mode) & capacity_mask;
+        unsigned long long h1 = fm_h1(qk, key_size) & num_buckets_mask;
+        unsigned long long h2 = fm_h2(qk, key_size) & num_buckets_mask;
+        if (h1 == h2) h2 = (h1 + 1u) & num_buckets_mask;
+        base1 = h1 * BUCKET_SIZE;
+        base2 = h2 * BUCKET_SIZE;
     }
-    home = __shfl_sync(FULL_WARP_MASK, home, 0);
+    base1 = __shfl_sync(FULL_WARP_MASK, base1, 0);
+    base2 = __shfl_sync(FULL_WARP_MASK, base2, 0);
 
-    unsigned long long base = 0;
+    unsigned int is_match = 0u;
+    unsigned long long my_slot = 0;
 
-    while (base <= capacity_mask) {
-        unsigned long long probe_dist = base + lane;
-        unsigned long long idx = (home + probe_dist) & capacity_mask;
-
-        unsigned int f = flags[idx];
-        unsigned int flag = GET_FLAG(f);
-        unsigned int dist = GET_DIST(f);
-
-        // Detect EMPTY and Robin Hood early exit
-        unsigned int empty_mask = __ballot_sync(FULL_WARP_MASK, flag == FLAG_EMPTY);
-        unsigned int rh_exit = (flag == FLAG_OCCUPIED && probe_dist > dist) ? 1u : 0u;
-        unsigned int exit_mask = __ballot_sync(FULL_WARP_MASK, rh_exit);
-        unsigned int term_mask = empty_mask | exit_mask;
-
-        // Detect key matches
-        unsigned int is_match = 0u;
-        if (flag == FLAG_OCCUPIED && probe_dist <= capacity_mask) {
-            is_match = fm_keys_equal(keys + idx * key_size, qk, key_size) ? 1u : 0u;
+    if (lane < BUCKET_SIZE) {
+        my_slot = base1 + lane;
+        unsigned int f = flags[my_slot];
+        if (f == FLAG_OCCUPIED) {
+            is_match = fm_keys_equal(keys + my_slot * key_size, qk, key_size) ? 1u : 0u;
         }
-        unsigned int match_mask = __ballot_sync(FULL_WARP_MASK, is_match);
-
-        // Filter matches to only those before termination point
-        if (term_mask != 0u) {
-            unsigned int first_term = __ffs(term_mask) - 1;
-            unsigned int valid_mask = (first_term < 31u) ? ((1u << (first_term + 1)) - 1) : FULL_WARP_MASK;
-            match_mask &= valid_mask;
+    } else if (lane < 2u * BUCKET_SIZE) {
+        my_slot = base2 + (lane - BUCKET_SIZE);
+        unsigned int f = flags[my_slot];
+        if (f == FLAG_OCCUPIED) {
+            is_match = fm_keys_equal(keys + my_slot * key_size, qk, key_size) ? 1u : 0u;
         }
+    }
 
-        if (match_mask != 0u) {
-            // Found — winning lane does atomicCAS to tombstone
-            unsigned int winner = __ffs(match_mask) - 1;
-            if (lane == winner) {
-                unsigned int old = atomicCAS(&flags[idx], f, FLAG_TOMBSTONE);
-                if (old == f) {
+    unsigned int match_mask = __ballot_sync(FULL_WARP_MASK, is_match);
+
+    if (match_mask != 0u) {
+        unsigned int winner = __ffs(match_mask) - 1;
+        if (lane == winner) {
+            unsigned int old = atomicCAS(&flags[my_slot], FLAG_OCCUPIED, FLAG_EMPTY);
+            if (old == FLAG_OCCUPIED) {
+                atomicAdd(num_removed, 1u);
+            }
+        }
+        return;
+    }
+
+    unsigned int n_stash = __ldg(stash_count);
+    if (n_stash > STASH_SIZE) n_stash = STASH_SIZE;
+
+    for (unsigned int si = lane; si < n_stash; si += WARP_SIZE) {
+        unsigned int f = stash_flags[si];
+        if (f == FLAG_OCCUPIED) {
+            if (fm_keys_equal(stash_keys + (unsigned long long)si * key_size, qk, key_size)) {
+                unsigned int old = atomicCAS(&stash_flags[si], FLAG_OCCUPIED, FLAG_EMPTY);
+                if (old == FLAG_OCCUPIED) {
                     atomicAdd(num_removed, 1u);
                 }
+                return;
             }
-            return;
         }
-
-        if (term_mask != 0u) {
-            return; // not found
-        }
-
-        // Handle INSERTING slots — don't skip past them
-        unsigned int inserting_mask = __ballot_sync(FULL_WARP_MASK, flag == FLAG_INSERTING);
-        if (inserting_mask != 0u) {
-            unsigned int first_inserting = __ffs(inserting_mask) - 1;
-            base += first_inserting;
-            continue;
-        }
-
-        base += WARP_SIZE;
     }
 }
 
-// ============================================================================
 #endif // COMPILE_QUERY
-// ============================================================================

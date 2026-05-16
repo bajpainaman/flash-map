@@ -16,8 +16,7 @@ struct Account {
 fn main() {
     let num_accounts: usize = 100_000;
 
-    let mut state: FlashMap<Pubkey, Account> =
-        FlashMap::with_capacity(num_accounts * 4).unwrap();
+    let mut state: FlashMap<Pubkey, Account> = FlashMap::with_capacity(num_accounts * 4).unwrap();
 
     println!("FlashMap created: {:?}", state);
 

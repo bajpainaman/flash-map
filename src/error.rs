@@ -37,4 +37,7 @@ pub enum FlashMapError {
 
     #[error("async task join failed: {0}")]
     AsyncJoin(String),
+
+    #[error("stash full: all {stash_size} stash entries used; reduce load or increase capacity")]
+    StashFull { stash_size: usize },
 }

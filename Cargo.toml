@@ -1,6 +1,6 @@
 [package]
 name = "flash-map"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 authors = ["Naman Bajpai"]
 description = "GPU-native concurrent hash map with bulk-only API. Robin Hood hashing, SoA layout, CUDA kernels. Designed for blockchain state, HFT, and batch-parallel workloads."
@@ -19,7 +19,7 @@ rayon = ["dep:rayon"]
 tokio = ["dep:tokio"]
 
 [dependencies]
-cudarc = { version = "0.12", optional = true, features = ["cuda-12000"] }
+cudarc = { version = "0.12", optional = true, features = ["cuda-12060"] }
 bytemuck = { version = "1.14", features = ["derive"] }
 thiserror = "2"
 rayon = { version = "1.10", optional = true }
