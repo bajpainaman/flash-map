@@ -76,6 +76,24 @@ pub(crate) fn murmur3_hash(key_bytes: &[u8]) -> u64 {
     h
 }
 
+/// Secondary hash for cuckoo hashing: bytes[8..16] as little-endian u64.
+///
+/// For cryptographic keys (ed25519 pubkeys, SHA256 digests), bytes[8..16]
+/// are independent of bytes[0..8], giving genuine independence with zero compute.
+/// Falls back to h1 XOR golden-ratio constant for short keys.
+#[inline]
+pub(crate) fn secondary_hash(key_bytes: &[u8]) -> u64 {
+    if key_bytes.len() <= 8 {
+        return identity_hash(key_bytes) ^ 0x9e3779b97f4a7c15u64;
+    }
+    let mut h: u64 = 0;
+    let end = key_bytes.len().min(16);
+    for (i, &b) in key_bytes[8..end].iter().enumerate() {
+        h |= (b as u64) << (i * 8);
+    }
+    h
+}
+
 /// Hash key bytes using the specified strategy.
 #[inline]
 pub(crate) fn hash_key(key_bytes: &[u8], strategy: HashStrategy) -> u64 {
@@ -114,5 +132,24 @@ mod tests {
     fn murmur3_deterministic() {
         let key = [10u8; 32];
         assert_eq!(murmur3_hash(&key), murmur3_hash(&key));
+    }
+
+    #[test]
+    fn secondary_hash_uses_bytes_8_16() {
+        let mut key = [0u8; 32];
+        key[8] = 0x42;
+        let h = secondary_hash(&key);
+        assert_eq!(h, 0x42u64);
+    }
+
+    #[test]
+    fn secondary_hash_independent_from_h1() {
+        // Use a key where bytes[0..8] != bytes[8..16] to test independence.
+        let mut key = [0u8; 32];
+        key[0] = 0x01; // h1 sees 0x01 in slot 0
+        key[8] = 0x02; // h2 sees 0x02 in slot 0
+        let h1 = identity_hash(&key);
+        let h2 = secondary_hash(&key);
+        assert_ne!(h1, h2, "h1 and h2 must differ when byte regions differ");
     }
 }

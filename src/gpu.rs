@@ -1,9 +1,9 @@
 use std::marker::PhantomData;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use bytemuck::Pod;
-use cudarc::driver::{CudaDevice, CudaSlice, LaunchAsync, LaunchConfig};
+use cudarc::driver::{CudaDevice, CudaSlice, DeviceRepr, LaunchAsync, LaunchConfig};
 use cudarc::nvrtc::compile_ptx;
 
 use crate::error::FlashMapError;
@@ -14,11 +14,14 @@ const MODULE_INSERT: &str = "flashmap_insert";
 const MODULE_QUERY: &str = "flashmap_query";
 const THREADS_PER_BLOCK: u32 = 256;
 const WARP_SIZE: u32 = 32;
-const MAX_LOAD_FACTOR: f64 = 1.0;
+const MAX_LOAD_FACTOR: f64 = 0.9;
+const BUCKET_SIZE: usize = 4;
+const STASH_SIZE: usize = 1024;
 
 const INSERT_KERNELS: &[&str] = &[
     "flashmap_bulk_insert",
     "flashmap_clear",
+    "flashmap_clear_stash",
     "flashmap_count",
 ];
 
@@ -28,41 +31,85 @@ const QUERY_KERNELS: &[&str] = &[
     "flashmap_bulk_remove",
 ];
 
+// ============================================================================
+// Raw kernel parameter helpers
+//
+// cudarc's LaunchAsync<(T0, T1, ...)> is implemented for tuples up to arity 12.
+// Our cuckoo kernels have 14+ parameters (main table + 4 stash buffers + scalars).
+// We use the &mut Vec<*mut c_void> overload which has no arity limit.
+//
+// SAFETY: Each `as_kernel_param()` pointer is valid for the duration of the
+// kernel launch. All slice/scalar storage lives in the enclosing stack frame.
+// ============================================================================
+
+/// Build a raw kernel parameter vector from DeviceRepr values.
+///
+/// Each arg is stored by its `as_kernel_param()` pointer. The vec is passed
+/// to `func.launch(cfg, &mut params)`.
+macro_rules! kernel_params {
+    ($($arg:expr),* $(,)?) => {{
+        let mut params: Vec<*mut ::std::ffi::c_void> = Vec::new();
+        $(params.push(($arg).as_kernel_param());)*
+        params
+    }};
+}
+
 /// GPU-backed FlashMap using CUDA kernels for bulk operations.
+/// Uses bucketed cuckoo hashing: BUCKET_SIZE=4, two hash functions, stash overflow.
 pub struct GpuFlashMap<K: Pod, V: Pod> {
     device: Arc<CudaDevice>,
     d_keys: CudaSlice<u8>,
     d_flags: CudaSlice<u32>,
     d_values: CudaSlice<u8>,
+    // Stash buffers for cuckoo overflow
+    d_stash_keys: CudaSlice<u8>,
+    d_stash_flags: CudaSlice<u32>,
+    d_stash_values: CudaSlice<u8>,
+    d_stash_count: CudaSlice<u32>,
     capacity: usize,
-    capacity_mask: u64,
+    num_buckets: usize,
+    num_buckets_mask: u64,
     len: AtomicUsize,
-    hash_mode: u32,
     _marker: PhantomData<(K, V)>,
 }
 
 impl<K: Pod, V: Pod> GpuFlashMap<K, V> {
     pub fn new(
         capacity: usize,
-        hash_strategy: HashStrategy,
+        _hash_strategy: HashStrategy,
         device_id: usize,
     ) -> Result<Self, FlashMapError> {
         if capacity == 0 {
             return Err(FlashMapError::ZeroCapacity);
         }
-
         let capacity = capacity.next_power_of_two();
-        let capacity_mask = (capacity - 1) as u64;
+        let device =
+            CudaDevice::new(device_id).map_err(|e| FlashMapError::CudaInit(e.to_string()))?;
+        Self::new_with_device(capacity, device)
+    }
+
+    /// Create a GpuFlashMap sharing an existing CUDA device context.
+    ///
+    /// Allows the FlashMap and Ed25519 verifier to share the same CUDA context
+    /// so CudaSlice buffers produced by the verifier can be consumed directly
+    /// by FlashMap device-resident APIs without going through host memory.
+    pub fn from_device(capacity: usize, device: Arc<CudaDevice>) -> Result<Self, FlashMapError> {
+        if capacity == 0 {
+            return Err(FlashMapError::ZeroCapacity);
+        }
+        let capacity = capacity.next_power_of_two();
+        Self::new_with_device(capacity, device)
+    }
+
+    fn new_with_device(capacity: usize, device: Arc<CudaDevice>) -> Result<Self, FlashMapError> {
+        let num_buckets = capacity / BUCKET_SIZE;
+        let num_buckets_mask = (num_buckets - 1) as u64;
         let key_size = std::mem::size_of::<K>();
         let value_size = std::mem::size_of::<V>();
 
-        let device = CudaDevice::new(device_id)
-            .map_err(|e| FlashMapError::CudaInit(e.to_string()))?;
-
         // Compile insert and query kernels as separate PTX modules.
-        // This isolates register allocation so warp-coop intrinsics
-        // in query kernels don't cause register spill in the insert
-        // kernel's local arrays (cur_key/cur_val).
+        // Isolates register allocation so warp-coop intrinsics in query kernels
+        // don't cause register spill in the insert kernel's local arrays.
         let insert_src = format!("#define COMPILE_INSERT\n{CUDA_KERNEL_SOURCE}");
         let query_src = format!("#define COMPILE_QUERY\n{CUDA_KERNEL_SOURCE}");
 
@@ -78,7 +125,7 @@ impl<K: Pod, V: Pod> GpuFlashMap<K, V> {
             .load_ptx(ptx_query, MODULE_QUERY, QUERY_KERNELS)
             .map_err(|e| FlashMapError::CudaInit(format!("module load (query): {e}")))?;
 
-        // SoA device buffers — zeroed (all flags = EMPTY)
+        // SoA device buffers — zeroed (all flags = EMPTY = 0)
         let d_keys: CudaSlice<u8> = device
             .alloc_zeros(capacity * key_size)
             .map_err(|e| FlashMapError::GpuAlloc(e.to_string()))?;
@@ -91,15 +138,36 @@ impl<K: Pod, V: Pod> GpuFlashMap<K, V> {
             .alloc_zeros(capacity * value_size)
             .map_err(|e| FlashMapError::GpuAlloc(e.to_string()))?;
 
+        // Stash buffers (~128KB total for typical key/value sizes)
+        let d_stash_keys: CudaSlice<u8> = device
+            .alloc_zeros(STASH_SIZE * key_size)
+            .map_err(|e| FlashMapError::GpuAlloc(e.to_string()))?;
+
+        let d_stash_flags: CudaSlice<u32> = device
+            .alloc_zeros(STASH_SIZE)
+            .map_err(|e| FlashMapError::GpuAlloc(e.to_string()))?;
+
+        let d_stash_values: CudaSlice<u8> = device
+            .alloc_zeros(STASH_SIZE * value_size)
+            .map_err(|e| FlashMapError::GpuAlloc(e.to_string()))?;
+
+        let d_stash_count: CudaSlice<u32> = device
+            .alloc_zeros(1)
+            .map_err(|e| FlashMapError::GpuAlloc(e.to_string()))?;
+
         Ok(Self {
             device,
             d_keys,
             d_flags,
             d_values,
+            d_stash_keys,
+            d_stash_flags,
+            d_stash_values,
+            d_stash_count,
             capacity,
-            capacity_mask,
+            num_buckets,
+            num_buckets_mask,
             len: AtomicUsize::new(0),
-            hash_mode: hash_strategy.to_mode(),
             _marker: PhantomData,
         })
     }
@@ -139,31 +207,44 @@ impl<K: Pod, V: Pod> GpuFlashMap<K, V> {
             .ok_or_else(|| FlashMapError::KernelLaunch("flashmap_bulk_get not found".into()))?;
 
         let total_threads = n as u32 * WARP_SIZE;
-        let grid = ((total_threads + THREADS_PER_BLOCK - 1) / THREADS_PER_BLOCK, 1, 1);
+        let grid = (
+            (total_threads + THREADS_PER_BLOCK - 1) / THREADS_PER_BLOCK,
+            1,
+            1,
+        );
         let cfg = LaunchConfig {
             grid_dim: grid,
             block_dim: (THREADS_PER_BLOCK, 1, 1),
             shared_mem_bytes: 0,
         };
 
+        // kernel signature: keys, flags, values, stash_keys, stash_flags,
+        //   stash_values, stash_count, query_keys, out_vals, out_found,
+        //   num_buckets_mask, key_size, value_size, num_queries
+        let mut ksize = key_size as u32;
+        let mut vsize = value_size as u32;
+        let mut nq = n as u32;
+        let mut nmask = self.num_buckets_mask;
+        let mut params = kernel_params![
+            &self.d_keys,
+            &self.d_flags,
+            &self.d_values,
+            &self.d_stash_keys,
+            &self.d_stash_flags,
+            &self.d_stash_values,
+            &self.d_stash_count,
+            &d_query,
+            &mut d_out_vals,
+            &mut d_out_found,
+            &mut nmask,
+            &mut ksize,
+            &mut vsize,
+            &mut nq,
+        ];
+
         unsafe {
-            func.launch(
-                cfg,
-                (
-                    &self.d_keys,
-                    &self.d_flags,
-                    &self.d_values,
-                    &d_query,
-                    &mut d_out_vals,
-                    &mut d_out_found,
-                    self.capacity_mask,
-                    key_size as u32,
-                    value_size as u32,
-                    n as u32,
-                    self.hash_mode,
-                ),
-            )
-            .map_err(|e| FlashMapError::KernelLaunch(e.to_string()))?;
+            func.launch(cfg, &mut params)
+                .map_err(|e| FlashMapError::KernelLaunch(e.to_string()))?;
         }
 
         let out_bytes = self
@@ -242,24 +323,33 @@ impl<K: Pod, V: Pod> GpuFlashMap<K, V> {
             shared_mem_bytes: 0,
         };
 
+        // kernel signature: keys, flags, values, stash_keys, stash_flags,
+        //   stash_values, stash_count, in_keys, in_vals,
+        //   num_buckets_mask, key_size, value_size, num_ops, num_inserted
+        let mut ksize = key_size as u32;
+        let mut vsize = value_size as u32;
+        let mut nops = n as u32;
+        let mut nmask = self.num_buckets_mask;
+        let mut params = kernel_params![
+            &mut self.d_keys,
+            &mut self.d_flags,
+            &mut self.d_values,
+            &mut self.d_stash_keys,
+            &mut self.d_stash_flags,
+            &mut self.d_stash_values,
+            &mut self.d_stash_count,
+            &d_in_keys,
+            &d_in_vals,
+            &mut nmask,
+            &mut ksize,
+            &mut vsize,
+            &mut nops,
+            &mut d_count,
+        ];
+
         unsafe {
-            func.launch(
-                cfg,
-                (
-                    &mut self.d_keys,
-                    &mut self.d_flags,
-                    &mut self.d_values,
-                    &d_in_keys,
-                    &d_in_vals,
-                    self.capacity_mask,
-                    key_size as u32,
-                    value_size as u32,
-                    n as u32,
-                    self.hash_mode,
-                    &mut d_count,
-                ),
-            )
-            .map_err(|e| FlashMapError::KernelLaunch(e.to_string()))?;
+            func.launch(cfg, &mut params)
+                .map_err(|e| FlashMapError::KernelLaunch(e.to_string()))?;
         }
 
         let count_vec = self
@@ -267,6 +357,17 @@ impl<K: Pod, V: Pod> GpuFlashMap<K, V> {
             .dtoh_sync_copy(&d_count)
             .map_err(|e| FlashMapError::Transfer(e.to_string()))?;
         let num_new = count_vec[0] as usize;
+
+        // Check for stash overflow
+        let stash_vec = self
+            .device
+            .dtoh_sync_copy(&self.d_stash_count)
+            .map_err(|e| FlashMapError::Transfer(e.to_string()))?;
+        if stash_vec[0] as usize > STASH_SIZE {
+            return Err(FlashMapError::StashFull {
+                stash_size: STASH_SIZE,
+            });
+        }
 
         self.len.fetch_add(num_new, Ordering::Relaxed);
         Ok(num_new)
@@ -297,28 +398,38 @@ impl<K: Pod, V: Pod> GpuFlashMap<K, V> {
             .ok_or_else(|| FlashMapError::KernelLaunch("flashmap_bulk_remove not found".into()))?;
 
         let total_threads = n as u32 * WARP_SIZE;
-        let grid = ((total_threads + THREADS_PER_BLOCK - 1) / THREADS_PER_BLOCK, 1, 1);
+        let grid = (
+            (total_threads + THREADS_PER_BLOCK - 1) / THREADS_PER_BLOCK,
+            1,
+            1,
+        );
         let cfg = LaunchConfig {
             grid_dim: grid,
             block_dim: (THREADS_PER_BLOCK, 1, 1),
             shared_mem_bytes: 0,
         };
 
+        // kernel signature: keys, flags, stash_keys, stash_flags, query_keys,
+        //   stash_count, num_buckets_mask, key_size, num_ops, num_removed
+        let mut ksize = key_size as u32;
+        let mut nops = n as u32;
+        let mut nmask = self.num_buckets_mask;
+        let mut params = kernel_params![
+            &self.d_keys,
+            &mut self.d_flags,
+            &mut self.d_stash_keys,
+            &mut self.d_stash_flags,
+            &d_query,
+            &self.d_stash_count,
+            &mut nmask,
+            &mut ksize,
+            &mut nops,
+            &mut d_count,
+        ];
+
         unsafe {
-            func.launch(
-                cfg,
-                (
-                    &self.d_keys,
-                    &mut self.d_flags,
-                    &d_query,
-                    self.capacity_mask,
-                    key_size as u32,
-                    n as u32,
-                    self.hash_mode,
-                    &mut d_count,
-                ),
-            )
-            .map_err(|e| FlashMapError::KernelLaunch(e.to_string()))?;
+            func.launch(cfg, &mut params)
+                .map_err(|e| FlashMapError::KernelLaunch(e.to_string()))?;
         }
 
         let count_vec = self
@@ -348,6 +459,7 @@ impl<K: Pod, V: Pod> GpuFlashMap<K, V> {
     }
 
     pub fn clear(&mut self) -> Result<(), FlashMapError> {
+        // Clear main table flags
         let func = self
             .device
             .get_func(MODULE_INSERT, "flashmap_clear")
@@ -364,8 +476,34 @@ impl<K: Pod, V: Pod> GpuFlashMap<K, V> {
             shared_mem_bytes: 0,
         };
 
+        let mut cap = self.capacity as u64;
+        let mut params = kernel_params![&mut self.d_flags, &mut cap];
         unsafe {
-            func.launch(cfg, (&mut self.d_flags, self.capacity as u64))
+            func.launch(cfg, &mut params)
+                .map_err(|e| FlashMapError::KernelLaunch(e.to_string()))?;
+        }
+
+        // Clear stash
+        let stash_func = self
+            .device
+            .get_func(MODULE_INSERT, "flashmap_clear_stash")
+            .ok_or_else(|| FlashMapError::KernelLaunch("flashmap_clear_stash not found".into()))?;
+
+        let stash_grid = (
+            (STASH_SIZE as u32 + THREADS_PER_BLOCK - 1) / THREADS_PER_BLOCK,
+            1,
+            1,
+        );
+        let stash_cfg = LaunchConfig {
+            grid_dim: stash_grid,
+            block_dim: (THREADS_PER_BLOCK, 1, 1),
+            shared_mem_bytes: 0,
+        };
+
+        let mut stash_params = kernel_params![&mut self.d_stash_flags, &mut self.d_stash_count];
+        unsafe {
+            stash_func
+                .launch(stash_cfg, &mut stash_params)
                 .map_err(|e| FlashMapError::KernelLaunch(e.to_string()))?;
         }
 
@@ -414,8 +552,6 @@ impl<K: Pod, V: Pod> GpuFlashMap<K, V> {
 
     /// Device-to-device bulk lookup. Keys already on GPU, results stay on GPU.
     ///
-    /// `d_query_keys`: device buffer of `count * size_of::<K>()` bytes.
-    ///
     /// Returns `(d_values, d_found)`:
     /// - `d_values`: `count * size_of::<V>()` bytes
     /// - `d_found`: `count` bytes (1 = found, 0 = miss)
@@ -447,40 +583,47 @@ impl<K: Pod, V: Pod> GpuFlashMap<K, V> {
             .ok_or_else(|| FlashMapError::KernelLaunch("flashmap_bulk_get not found".into()))?;
 
         let total_threads = count as u32 * WARP_SIZE;
-        let grid = ((total_threads + THREADS_PER_BLOCK - 1) / THREADS_PER_BLOCK, 1, 1);
+        let grid = (
+            (total_threads + THREADS_PER_BLOCK - 1) / THREADS_PER_BLOCK,
+            1,
+            1,
+        );
         let cfg = LaunchConfig {
             grid_dim: grid,
             block_dim: (THREADS_PER_BLOCK, 1, 1),
             shared_mem_bytes: 0,
         };
 
+        let mut ksize = key_size as u32;
+        let mut vsize = value_size as u32;
+        let mut nq = count as u32;
+        let mut nmask = self.num_buckets_mask;
+        let mut params = kernel_params![
+            &self.d_keys,
+            &self.d_flags,
+            &self.d_values,
+            &self.d_stash_keys,
+            &self.d_stash_flags,
+            &self.d_stash_values,
+            &self.d_stash_count,
+            d_query_keys,
+            &mut d_out_vals,
+            &mut d_out_found,
+            &mut nmask,
+            &mut ksize,
+            &mut vsize,
+            &mut nq,
+        ];
+
         unsafe {
-            func.launch(
-                cfg,
-                (
-                    &self.d_keys,
-                    &self.d_flags,
-                    &self.d_values,
-                    d_query_keys,
-                    &mut d_out_vals,
-                    &mut d_out_found,
-                    self.capacity_mask,
-                    key_size as u32,
-                    value_size as u32,
-                    count as u32,
-                    self.hash_mode,
-                ),
-            )
-            .map_err(|e| FlashMapError::KernelLaunch(e.to_string()))?;
+            func.launch(cfg, &mut params)
+                .map_err(|e| FlashMapError::KernelLaunch(e.to_string()))?;
         }
 
         Ok((d_out_vals, d_out_found))
     }
 
     /// Device-to-device values-only lookup. No found mask allocated.
-    ///
-    /// For pipelines where all keys are guaranteed to exist (e.g., Merkle
-    /// tree child lookups). Missing keys get zeroed values (from alloc_zeros).
     pub fn bulk_get_values_device(
         &self,
         d_query_keys: &CudaSlice<u8>,
@@ -506,30 +649,40 @@ impl<K: Pod, V: Pod> GpuFlashMap<K, V> {
             })?;
 
         let total_threads = count as u32 * WARP_SIZE;
-        let grid = ((total_threads + THREADS_PER_BLOCK - 1) / THREADS_PER_BLOCK, 1, 1);
+        let grid = (
+            (total_threads + THREADS_PER_BLOCK - 1) / THREADS_PER_BLOCK,
+            1,
+            1,
+        );
         let cfg = LaunchConfig {
             grid_dim: grid,
             block_dim: (THREADS_PER_BLOCK, 1, 1),
             shared_mem_bytes: 0,
         };
 
+        let mut ksize = key_size as u32;
+        let mut vsize = value_size as u32;
+        let mut nq = count as u32;
+        let mut nmask = self.num_buckets_mask;
+        let mut params = kernel_params![
+            &self.d_keys,
+            &self.d_flags,
+            &self.d_values,
+            &self.d_stash_keys,
+            &self.d_stash_flags,
+            &self.d_stash_values,
+            &self.d_stash_count,
+            d_query_keys,
+            &mut d_out_vals,
+            &mut nmask,
+            &mut ksize,
+            &mut vsize,
+            &mut nq,
+        ];
+
         unsafe {
-            func.launch(
-                cfg,
-                (
-                    &self.d_keys,
-                    &self.d_flags,
-                    &self.d_values,
-                    d_query_keys,
-                    &mut d_out_vals,
-                    self.capacity_mask,
-                    key_size as u32,
-                    value_size as u32,
-                    count as u32,
-                    self.hash_mode,
-                ),
-            )
-            .map_err(|e| FlashMapError::KernelLaunch(e.to_string()))?;
+            func.launch(cfg, &mut params)
+                .map_err(|e| FlashMapError::KernelLaunch(e.to_string()))?;
         }
 
         Ok(d_out_vals)
@@ -569,35 +722,43 @@ impl<K: Pod, V: Pod> GpuFlashMap<K, V> {
         let func = self
             .device
             .get_func(MODULE_INSERT, "flashmap_bulk_insert")
-            .ok_or_else(|| {
-                FlashMapError::KernelLaunch("flashmap_bulk_insert not found".into())
-            })?;
+            .ok_or_else(|| FlashMapError::KernelLaunch("flashmap_bulk_insert not found".into()))?;
 
-        let grid = ((count as u32 + THREADS_PER_BLOCK - 1) / THREADS_PER_BLOCK, 1, 1);
+        let grid = (
+            (count as u32 + THREADS_PER_BLOCK - 1) / THREADS_PER_BLOCK,
+            1,
+            1,
+        );
         let cfg = LaunchConfig {
             grid_dim: grid,
             block_dim: (THREADS_PER_BLOCK, 1, 1),
             shared_mem_bytes: 0,
         };
 
+        let mut ksize = key_size as u32;
+        let mut vsize = value_size as u32;
+        let mut nops = count as u32;
+        let mut nmask = self.num_buckets_mask;
+        let mut params = kernel_params![
+            &mut self.d_keys,
+            &mut self.d_flags,
+            &mut self.d_values,
+            &mut self.d_stash_keys,
+            &mut self.d_stash_flags,
+            &mut self.d_stash_values,
+            &mut self.d_stash_count,
+            d_in_keys,
+            d_in_vals,
+            &mut nmask,
+            &mut ksize,
+            &mut vsize,
+            &mut nops,
+            &mut d_count,
+        ];
+
         unsafe {
-            func.launch(
-                cfg,
-                (
-                    &mut self.d_keys,
-                    &mut self.d_flags,
-                    &mut self.d_values,
-                    d_in_keys,
-                    d_in_vals,
-                    self.capacity_mask,
-                    key_size as u32,
-                    value_size as u32,
-                    count as u32,
-                    self.hash_mode,
-                    &mut d_count,
-                ),
-            )
-            .map_err(|e| FlashMapError::KernelLaunch(e.to_string()))?;
+            func.launch(cfg, &mut params)
+                .map_err(|e| FlashMapError::KernelLaunch(e.to_string()))?;
         }
 
         let count_vec = self
@@ -606,8 +767,53 @@ impl<K: Pod, V: Pod> GpuFlashMap<K, V> {
             .map_err(|e| FlashMapError::Transfer(e.to_string()))?;
         let num_new = count_vec[0] as usize;
 
+        let stash_vec = self
+            .device
+            .dtoh_sync_copy(&self.d_stash_count)
+            .map_err(|e| FlashMapError::Transfer(e.to_string()))?;
+        if stash_vec[0] as usize > STASH_SIZE {
+            return Err(FlashMapError::StashFull {
+                stash_size: STASH_SIZE,
+            });
+        }
+
         self.len.fetch_add(num_new, Ordering::Relaxed);
         Ok(num_new)
+    }
+
+    /// Call `f` with references to all internal GPU table slices.
+    ///
+    /// This enables external CUDA kernels (such as `execute_transfers_gpu`) to
+    /// operate directly on the cuckoo table's device memory without going through
+    /// the FlashMap Rust API, eliminating any additional D→H/H→D transfers.
+    ///
+    /// The closure receives:
+    /// - `d_keys` / `d_flags` / `d_values` — main table SoA buffers
+    /// - `d_stash_keys` / `d_stash_flags` / `d_stash_values` / `d_stash_count` — stash
+    /// - `num_buckets_mask` — for cuckoo bucket indexing (`num_buckets - 1`)
+    pub fn with_gpu_table_raw<R, F>(&self, f: F) -> R
+    where
+        F: FnOnce(
+            &CudaSlice<u8>,  // d_keys
+            &CudaSlice<u32>, // d_flags
+            &CudaSlice<u8>,  // d_values
+            &CudaSlice<u8>,  // d_stash_keys
+            &CudaSlice<u32>, // d_stash_flags
+            &CudaSlice<u8>,  // d_stash_values
+            &CudaSlice<u32>, // d_stash_count
+            u64,             // num_buckets_mask
+        ) -> R,
+    {
+        f(
+            &self.d_keys,
+            &self.d_flags,
+            &self.d_values,
+            &self.d_stash_keys,
+            &self.d_stash_flags,
+            &self.d_stash_values,
+            &self.d_stash_count,
+            self.num_buckets_mask,
+        )
     }
 
     /// Device-to-device insert without count readback. Fully async.
@@ -636,35 +842,43 @@ impl<K: Pod, V: Pod> GpuFlashMap<K, V> {
         let func = self
             .device
             .get_func(MODULE_INSERT, "flashmap_bulk_insert")
-            .ok_or_else(|| {
-                FlashMapError::KernelLaunch("flashmap_bulk_insert not found".into())
-            })?;
+            .ok_or_else(|| FlashMapError::KernelLaunch("flashmap_bulk_insert not found".into()))?;
 
-        let grid = ((count as u32 + THREADS_PER_BLOCK - 1) / THREADS_PER_BLOCK, 1, 1);
+        let grid = (
+            (count as u32 + THREADS_PER_BLOCK - 1) / THREADS_PER_BLOCK,
+            1,
+            1,
+        );
         let cfg = LaunchConfig {
             grid_dim: grid,
             block_dim: (THREADS_PER_BLOCK, 1, 1),
             shared_mem_bytes: 0,
         };
 
+        let mut ksize = key_size as u32;
+        let mut vsize = value_size as u32;
+        let mut nops = count as u32;
+        let mut nmask = self.num_buckets_mask;
+        let mut params = kernel_params![
+            &mut self.d_keys,
+            &mut self.d_flags,
+            &mut self.d_values,
+            &mut self.d_stash_keys,
+            &mut self.d_stash_flags,
+            &mut self.d_stash_values,
+            &mut self.d_stash_count,
+            d_in_keys,
+            d_in_vals,
+            &mut nmask,
+            &mut ksize,
+            &mut vsize,
+            &mut nops,
+            &mut d_count,
+        ];
+
         unsafe {
-            func.launch(
-                cfg,
-                (
-                    &mut self.d_keys,
-                    &mut self.d_flags,
-                    &mut self.d_values,
-                    d_in_keys,
-                    d_in_vals,
-                    self.capacity_mask,
-                    key_size as u32,
-                    value_size as u32,
-                    count as u32,
-                    self.hash_mode,
-                    &mut d_count,
-                ),
-            )
-            .map_err(|e| FlashMapError::KernelLaunch(e.to_string()))?;
+            func.launch(cfg, &mut params)
+                .map_err(|e| FlashMapError::KernelLaunch(e.to_string()))?;
         }
 
         self.len.fetch_add(count, Ordering::Relaxed);
@@ -696,8 +910,10 @@ impl<K: Pod, V: Pod> GpuFlashMap<K, V> {
             shared_mem_bytes: 0,
         };
 
+        let mut cap = self.capacity as u64;
+        let mut params = kernel_params![&self.d_flags, &mut cap, &mut d_count];
         unsafe {
-            func.launch(cfg, (&self.d_flags, self.capacity as u64, &mut d_count))
+            func.launch(cfg, &mut params)
                 .map_err(|e| FlashMapError::KernelLaunch(e.to_string()))?;
         }
 

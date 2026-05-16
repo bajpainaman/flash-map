@@ -33,9 +33,7 @@ pub struct AsyncFlashMap<K: Pod, V: Pod> {
     inner: Arc<std::sync::RwLock<FlashMap<K, V>>>,
 }
 
-impl<K: Pod + Send + Sync + 'static, V: Pod + Send + Sync + 'static>
-    AsyncFlashMap<K, V>
-{
+impl<K: Pod + Send + Sync + 'static, V: Pod + Send + Sync + 'static> AsyncFlashMap<K, V> {
     /// Wrap an existing [`FlashMap`] for async usage.
     pub fn new(map: FlashMap<K, V>) -> Self {
         Self {
@@ -45,15 +43,10 @@ impl<K: Pod + Send + Sync + 'static, V: Pod + Send + Sync + 'static>
 
     /// Async bulk lookup. Runs on a blocking thread to avoid stalling
     /// the tokio runtime during GPU kernel execution or CPU probing.
-    pub async fn bulk_get(
-        &self,
-        keys: Vec<K>,
-    ) -> Result<Vec<Option<V>>, FlashMapError> {
+    pub async fn bulk_get(&self, keys: Vec<K>) -> Result<Vec<Option<V>>, FlashMapError> {
         let inner = Arc::clone(&self.inner);
         task::spawn_blocking(move || {
-            let map = inner
-                .read()
-                .map_err(|_| FlashMapError::LockPoisoned)?;
+            let map = inner.read().map_err(|_| FlashMapError::LockPoisoned)?;
             map.bulk_get(&keys)
         })
         .await
@@ -61,15 +54,10 @@ impl<K: Pod + Send + Sync + 'static, V: Pod + Send + Sync + 'static>
     }
 
     /// Async bulk insert. Runs on a blocking thread.
-    pub async fn bulk_insert(
-        &self,
-        pairs: Vec<(K, V)>,
-    ) -> Result<usize, FlashMapError> {
+    pub async fn bulk_insert(&self, pairs: Vec<(K, V)>) -> Result<usize, FlashMapError> {
         let inner = Arc::clone(&self.inner);
         task::spawn_blocking(move || {
-            let mut map = inner
-                .write()
-                .map_err(|_| FlashMapError::LockPoisoned)?;
+            let mut map = inner.write().map_err(|_| FlashMapError::LockPoisoned)?;
             map.bulk_insert(&pairs)
         })
         .await
@@ -77,15 +65,10 @@ impl<K: Pod + Send + Sync + 'static, V: Pod + Send + Sync + 'static>
     }
 
     /// Async bulk remove. Runs on a blocking thread.
-    pub async fn bulk_remove(
-        &self,
-        keys: Vec<K>,
-    ) -> Result<usize, FlashMapError> {
+    pub async fn bulk_remove(&self, keys: Vec<K>) -> Result<usize, FlashMapError> {
         let inner = Arc::clone(&self.inner);
         task::spawn_blocking(move || {
-            let mut map = inner
-                .write()
-                .map_err(|_| FlashMapError::LockPoisoned)?;
+            let mut map = inner.write().map_err(|_| FlashMapError::LockPoisoned)?;
             map.bulk_remove(&keys)
         })
         .await
@@ -96,9 +79,7 @@ impl<K: Pod + Send + Sync + 'static, V: Pod + Send + Sync + 'static>
     pub async fn clear(&self) -> Result<(), FlashMapError> {
         let inner = Arc::clone(&self.inner);
         task::spawn_blocking(move || {
-            let mut map = inner
-                .write()
-                .map_err(|_| FlashMapError::LockPoisoned)?;
+            let mut map = inner.write().map_err(|_| FlashMapError::LockPoisoned)?;
             map.clear()
         })
         .await
@@ -107,10 +88,7 @@ impl<K: Pod + Send + Sync + 'static, V: Pod + Send + Sync + 'static>
 
     /// Current number of entries.
     pub fn len(&self) -> Result<usize, FlashMapError> {
-        let map = self
-            .inner
-            .read()
-            .map_err(|_| FlashMapError::LockPoisoned)?;
+        let map = self.inner.read().map_err(|_| FlashMapError::LockPoisoned)?;
         Ok(map.len())
     }
 
@@ -121,19 +99,13 @@ impl<K: Pod + Send + Sync + 'static, V: Pod + Send + Sync + 'static>
 
     /// Total slot capacity.
     pub fn capacity(&self) -> Result<usize, FlashMapError> {
-        let map = self
-            .inner
-            .read()
-            .map_err(|_| FlashMapError::LockPoisoned)?;
+        let map = self.inner.read().map_err(|_| FlashMapError::LockPoisoned)?;
         Ok(map.capacity())
     }
 
     /// Current load factor.
     pub fn load_factor(&self) -> Result<f64, FlashMapError> {
-        let map = self
-            .inner
-            .read()
-            .map_err(|_| FlashMapError::LockPoisoned)?;
+        let map = self.inner.read().map_err(|_| FlashMapError::LockPoisoned)?;
         Ok(map.load_factor())
     }
 }
